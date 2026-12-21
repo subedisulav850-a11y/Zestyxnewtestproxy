@@ -1,66 +1,119 @@
 
-name: Build & Release APK
+name: Zesty Build & Release APK
 
 on:
   push:
     tags:
       - "v*"
+
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0). Leave empty to build only."
+        description: "Release tag (optional)"
         required: false
         default: ""
 
 permissions:
   contents: write
 
+concurrency:
+  group: zesty-apk-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: Build Android APK
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
-      - name: Checkout
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Gradle 8.5
+      - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.5"
 
-      - name: Build Release APK
+      - name: Verify Environment
         run: |
+          java -version
           gradle --version
-          gradle assembleRelease --no-daemon
 
-      - name: Locate APK
-        id: apk
-        shell: bash
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Branch: $GITHUB_REF_NAME"
+
+      - name: Validate Android Project
         run: |
-          APK=$(find app/build/outputs/apk -type f -name "*.apk" | head -n 1)
-
-          if [ -z "$APK" ]; then
-            echo "ERROR: Release APK not found!"
+          if [ ! -d "app" ]; then
+            echo "::error::App directory not found"
             exit 1
           fi
 
-          echo "path=$APK" >> "$GITHUB_OUTPUT"
-          echo "APK generated: $APK"
+          if [ ! -f "settings.gradle" ] && [ ! -f "settings.gradle.kts" ]; then
+            echo "::error::Gradle settings file not found"
+            exit 1
+          fi
 
-      - name: Upload Artifact
+          echo "Android project detected."
+
+      - name: Build Release APK
+        shell: bash
+        run: |
+          set -o pipefail
+
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew \
+              --no-daemon \
+              --stacktrace \
+              --warning-mode all \
+              clean assembleRelease
+          else
+            gradle \
+              --no-daemon \
+              --stacktrace \
+              --warning-mode all \
+              clean assembleRelease
+          fi
+
+      - name: Find Release APK
+        id: apk
+        shell: bash
+        run: |
+          mkdir -p release
+
+          APK=$(find app/build/outputs/apk/release \
+            -type f -name "*.apk" 2>/dev/null | head -n 1)
+
+          if [ -z "$APK" ]; then
+            echo "::error::Release APK was not generated"
+            find app/build/outputs -type f || true
+            exit 1
+          fi
+
+          cp "$APK" release/ZestyCaptureProxy.apk
+
+          echo "APK_PATH=release/ZestyCaptureProxy.apk" >> "$GITHUB_OUTPUT"
+
+          ls -lh release/
+
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ZestyCaptureProxy-release
-          path: ${{ steps.apk.outputs.path }}
+          path: release/ZestyCaptureProxy.apk
           if-no-files-found: error
+          retention-days: 14
 
   release:
+    name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
@@ -72,21 +125,28 @@ jobs:
           name: ZestyCaptureProxy-release
           path: release
 
+      - name: Validate Release Tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+
+          if [[ ! "$TAG" =~ ^v[0-9].* ]]; then
+            echo "::error::Invalid release tag: $TAG"
+            exit 1
+          fi
+
+          echo "value=$TAG" >> "$GITHUB_OUTPUT"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: Zesty Capture Proxy ${{ inputs.tag || github.ref_name }}
-          body: |
-            ## Zesty Capture Proxy (`com.zesty.capture`)
-
-            Root HTTP/HTTPS capture for a selected app.
-
-            - Sideload the APK.
-            - Grant superuser permission.
-            - Install the CA certificate from Settings.
-            - Select an app.
-            - Start capture.
-          files: release/*.apk
+          tag_name: ${{ steps.tag.outputs.value }}
+          name: Zesty Capture Proxy ${{ steps.tag.outputs.value }}
+          generate_release_notes: true
+          files: release/ZestyCaptureProxy.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
